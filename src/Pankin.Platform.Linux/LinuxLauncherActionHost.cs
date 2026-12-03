@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Pankin.Core.Abstractions;
+using Pankin.Core.Modules.Hosting;
 
 namespace Pankin.Platform.Linux;
 
@@ -38,11 +39,11 @@ public sealed class LinuxLauncherActionHost : ILauncherActionHost
         {
             try
             {
-                var psi = new ProcessStartInfo
+                var psi = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo
                 {
                     UseShellExecute = false,
                     CreateNoWindow = true
-                };
+                });
 
                 bool isUrl = pathOrUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                              pathOrUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
@@ -95,26 +96,17 @@ public sealed class LinuxLauncherActionHost : ILauncherActionHost
                 // 优先尝试使用常见文件管理器的高亮选中参数
                 if (File.Exists(path))
                 {
-                    if (IsCommandAvailable("nautilus"))
+                    (string Command, string Flag)? fileManager =
+                        IsCommandAvailable("nautilus") ? ("nautilus", "--select") :
+                        IsCommandAvailable("dolphin") ? ("dolphin", "--select") :
+                        IsCommandAvailable("nemo") ? ("nemo", "--no-desktop") :
+                        null;
+
+                    if (fileManager is { } fm)
                     {
-                        var psi = new ProcessStartInfo("nautilus") { UseShellExecute = false, CreateNoWindow = true };
-                        psi.ArgumentList.Add("--select");
-                        psi.ArgumentList.Add(path);
-                        using var proc = Process.Start(psi);
-                        if (proc != null) return true;
-                    }
-                    else if (IsCommandAvailable("dolphin"))
-                    {
-                        var psi = new ProcessStartInfo("dolphin") { UseShellExecute = false, CreateNoWindow = true };
-                        psi.ArgumentList.Add("--select");
-                        psi.ArgumentList.Add(path);
-                        using var proc = Process.Start(psi);
-                        if (proc != null) return true;
-                    }
-                    else if (IsCommandAvailable("nemo"))
-                    {
-                        var psi = new ProcessStartInfo("nemo") { UseShellExecute = false, CreateNoWindow = true };
-                        psi.ArgumentList.Add("--no-desktop");
+                        var psi = ProcessEnvironmentHelper.StripAppImageEnvironment(
+                            new ProcessStartInfo(fm.Command) { UseShellExecute = false, CreateNoWindow = true });
+                        psi.ArgumentList.Add(fm.Flag);
                         psi.ArgumentList.Add(path);
                         using var proc = Process.Start(psi);
                         if (proc != null) return true;
@@ -122,7 +114,8 @@ public sealed class LinuxLauncherActionHost : ILauncherActionHost
                 }
 
                 // 兜底直接打开所在目录
-                var fallbackPsi = new ProcessStartInfo("xdg-open") { UseShellExecute = false, CreateNoWindow = true };
+                var fallbackPsi = ProcessEnvironmentHelper.StripAppImageEnvironment(
+                    new ProcessStartInfo("xdg-open") { UseShellExecute = false, CreateNoWindow = true });
                 fallbackPsi.ArgumentList.Add(dir);
                 using var fallback = Process.Start(fallbackPsi);
                 return fallback != null;
@@ -151,13 +144,13 @@ public sealed class LinuxLauncherActionHost : ILauncherActionHost
                     ? $"pkexec bash -c \"{command.Replace("\"", "\\\"")}; exec bash\""
                     : $"{command}; exec bash";
 
-                var psi = new ProcessStartInfo
+                var psi = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo
                 {
                     FileName = terminal,
                     WorkingDirectory = workDir,
                     UseShellExecute = false,
                     CreateNoWindow = true
-                };
+                });
 
                 var termName = Path.GetFileName(terminal).ToLowerInvariant();
                 switch (termName)
@@ -234,12 +227,12 @@ public sealed class LinuxLauncherActionHost : ILauncherActionHost
                 {
                     using var proc = new Process
                     {
-                        StartInfo = new ProcessStartInfo("wl-copy")
+                        StartInfo = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo("wl-copy")
                         {
                             RedirectStandardInput = true,
                             UseShellExecute = false,
                             CreateNoWindow = true
-                        }
+                        })
                     };
                     if (proc.Start())
                     {
@@ -255,12 +248,12 @@ public sealed class LinuxLauncherActionHost : ILauncherActionHost
                 {
                     using var proc = new Process
                     {
-                        StartInfo = new ProcessStartInfo("xclip", "-selection clipboard")
+                        StartInfo = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo("xclip", "-selection clipboard")
                         {
                             RedirectStandardInput = true,
                             UseShellExecute = false,
                             CreateNoWindow = true
-                        }
+                        })
                     };
                     if (proc.Start())
                     {
@@ -286,12 +279,12 @@ public sealed class LinuxLauncherActionHost : ILauncherActionHost
         {
             try
             {
-                var psi = new ProcessStartInfo
+                var psi = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo
                 {
                     FileName = "/bin/sh",
                     UseShellExecute = false,
                     CreateNoWindow = true
-                };
+                });
 
                 string shellScript = command.ToLowerInvariant() switch
                 {

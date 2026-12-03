@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Pankin.Core.Abstractions;
 using Pankin.Core.Launcher;
+using Pankin.Core.Modules.Hosting;
 
 namespace Pankin.Platform.Linux;
 
@@ -237,20 +238,21 @@ public sealed partial class LinuxAppScanner : IAppScanner
                 // Discovered AppImages are executed directly, never interpreted by a shell.
                 if (Path.GetExtension(app.DesktopFilePath).Equals(".AppImage", StringComparison.OrdinalIgnoreCase))
                 {
-                    using var appImageProcess = Process.Start(new ProcessStartInfo
+                    var appImagePsi = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo
                     {
                         FileName = app.DesktopFilePath, UseShellExecute = false,
                         WorkingDirectory = app.WorkingDirectory ?? Path.GetDirectoryName(app.DesktopFilePath)!
                     });
+                    using var appImageProcess = Process.Start(appImagePsi);
                     return appImageProcess != null;
                 }
 
-                var psi = new ProcessStartInfo
+                var psi = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo
                 {
                     FileName = "/bin/sh",
                     UseShellExecute = false,
                     CreateNoWindow = true
-                };
+                });
 
                 string execCommand = app.Exec;
                 if (app.Terminal)

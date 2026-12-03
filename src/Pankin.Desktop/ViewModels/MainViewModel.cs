@@ -12,6 +12,7 @@ using CommunityToolkit.Mvvm.Input;
 using Pankin.Core.Abstractions;
 using Pankin.Core.Launcher;
 using Pankin.Core.Localization;
+using Pankin.Core.Modules.Hosting;
 using Pankin.Desktop.Services;
 
 namespace Pankin.Desktop.ViewModels;
@@ -1131,38 +1132,23 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
-    private static void LaunchFileWithDefaultApp(string targetPath)
-    {
-        try
-        {
-            using var proc = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = "xdg-open",
-                    ArgumentList = { targetPath },
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }
-            };
-            proc.Start();
-        }
-        catch { }
-    }
+    private static void LaunchFileWithDefaultApp(string targetPath) => LaunchWithXdgOpen(targetPath);
 
-    private static void LaunchWebUrl(string url)
+    private static void LaunchWebUrl(string url) => LaunchWithXdgOpen(url);
+
+    private static void LaunchWithXdgOpen(string target)
     {
         try
         {
             using var proc = new Process
             {
-                StartInfo = new ProcessStartInfo
+                StartInfo = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo
                 {
                     FileName = "xdg-open",
-                    ArgumentList = { url },
+                    ArgumentList = { target },
                     UseShellExecute = false,
                     CreateNoWindow = true
-                }
+                })
             };
             proc.Start();
         }

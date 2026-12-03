@@ -12,6 +12,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Pankin.Core.Ai;
 using Pankin.Core.Localization;
+using Pankin.Core.Modules.Hosting;
 using Pankin.Core.Settings;
 using Pankin.Desktop.Services;
 using Pankin.Desktop.ViewModels.Modules;
@@ -1190,7 +1191,13 @@ public partial class SettingsViewModel : ViewModelBase
     {
         try
         {
-            Process.Start(new ProcessStartInfo("xdg-open", path) { UseShellExecute = false, CreateNoWindow = true });
+            var psi = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo("xdg-open")
+            {
+                ArgumentList = { path },
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            using var proc = Process.Start(psi);
         }
         catch { }
     }
@@ -1199,14 +1206,14 @@ public partial class SettingsViewModel : ViewModelBase
     {
         try
         {
-            var psi = new ProcessStartInfo("notify-send")
+            var psi = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo("notify-send")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true
-            };
+            });
             psi.ArgumentList.Add(title);
             psi.ArgumentList.Add(body);
-            Process.Start(psi);
+            using var proc = Process.Start(psi);
         }
         catch { }
     }

@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Pankin.Core.FolderJump;
+using Pankin.Core.Modules.Hosting;
 
 namespace Pankin.Platform.Linux;
 
@@ -163,13 +164,13 @@ public sealed class LinuxFolderJumpService : IFolderJumpService
         {
             using var proc = new Process
             {
-                StartInfo = new ProcessStartInfo
+                StartInfo = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo
                 {
                     FileName = "xdg-open",
                     ArgumentList = { path },
                     UseShellExecute = false,
                     CreateNoWindow = true
-                }
+                })
             };
 
             if (proc.Start())

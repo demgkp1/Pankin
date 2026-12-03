@@ -10,6 +10,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Pankin.Core.Ai;
 using Pankin.Core.Localization;
+using Pankin.Core.Modules.Hosting;
 using Pankin.Desktop.Services;
 
 namespace Pankin.Desktop.ViewModels;
@@ -379,21 +380,7 @@ public partial class SuperPanelViewModel : ViewModelBase
         if (!string.IsNullOrWhiteSpace(query))
         {
             RequestHideWindow?.Invoke();
-            try
-            {
-                using var proc = new Process
-                {
-                    StartInfo = new ProcessStartInfo
-                    {
-                        FileName = "xdg-open",
-                        ArgumentList = { $"https://cn.bing.com/search?q={Uri.EscapeDataString(query)}" },
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    }
-                };
-                proc.Start();
-            }
-            catch { }
+            LaunchWithXdgOpen($"https://cn.bing.com/search?q={Uri.EscapeDataString(query)}");
         }
     }
 
@@ -411,28 +398,14 @@ public partial class SuperPanelViewModel : ViewModelBase
     {
         if (string.IsNullOrWhiteSpace(SourceText)) return;
         RequestHideWindow?.Invoke();
-        try
+        var url = SourceText.Trim();
+        if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
+            !url.StartsWith("ftp://", StringComparison.OrdinalIgnoreCase))
         {
-            var url = SourceText.Trim();
-            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-                !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
-                !url.StartsWith("ftp://", StringComparison.OrdinalIgnoreCase))
-            {
-                url = "https://" + url;
-            }
-            using var proc = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = "xdg-open",
-                    ArgumentList = { url },
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }
-            };
-            proc.Start();
+            url = "https://" + url;
         }
-        catch { }
+        LaunchWithXdgOpen(url);
     }
 
     [RelayCommand]
@@ -440,22 +413,34 @@ public partial class SuperPanelViewModel : ViewModelBase
     {
         if (string.IsNullOrWhiteSpace(SourceText)) return;
         RequestHideWindow?.Invoke();
-        try
+        var path = SourceText.Trim();
+        if (path.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
         {
-            var path = SourceText.Trim();
-            if (path.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+            try
             {
                 path = new Uri(path).LocalPath;
             }
+            catch
+            {
+                return;
+            }
+        }
+        LaunchWithXdgOpen(path);
+    }
+
+    private static void LaunchWithXdgOpen(string target)
+    {
+        try
+        {
             using var proc = new Process
             {
-                StartInfo = new ProcessStartInfo
+                StartInfo = ProcessEnvironmentHelper.StripAppImageEnvironment(new ProcessStartInfo
                 {
                     FileName = "xdg-open",
-                    ArgumentList = { path },
+                    ArgumentList = { target },
                     UseShellExecute = false,
                     CreateNoWindow = true
-                }
+                })
             };
             proc.Start();
         }
