@@ -13,6 +13,7 @@ public sealed class LinuxAutostartService : IAutostartService
     private const string DesktopFileName = "pankin.desktop";
     private readonly string _autostartFilePath;
     private readonly string _applicationDesktopFilePath;
+    private readonly string _xdgDataHome;
     private readonly Func<IReadOnlyList<string>> _launchCommandProvider;
 
     public LinuxAutostartService(
@@ -27,6 +28,21 @@ public sealed class LinuxAutostartService : IAutostartService
             "XDG_DATA_HOME",
             Path.Combine(".local", "share"),
             "applications");
+        _xdgDataHome = ResolveXdgDataHome(customApplicationsDir);
+    }
+
+    private static string ResolveXdgDataHome(string? customApplicationsDir)
+    {
+        if (!string.IsNullOrWhiteSpace(customApplicationsDir))
+        {
+            var trimmed = Path.TrimEndingDirectorySeparator(customApplicationsDir);
+            return Path.GetDirectoryName(trimmed) ?? trimmed;
+        }
+
+        var xdgDataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+        return string.IsNullOrWhiteSpace(xdgDataHome)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "share")
+            : xdgDataHome;
     }
 
     private static string ResolveXdgDesktopFilePath(
@@ -167,9 +183,11 @@ public sealed class LinuxAutostartService : IAutostartService
                     .AppendLine("Name=Pankin")
                     .AppendLine("Comment=Pankin Desktop Assistant")
                     .AppendLine($"Exec={exec}")
+                    .AppendLine("Icon=pankin")
                     .AppendLine("Terminal=false")
                     .AppendLine("StartupNotify=false")
                     .AppendLine("Categories=Utility;")
+                    .AppendLine("StartupWMClass=pankin")
                     .AppendLine("X-GNOME-Autostart-enabled=true")
                     .ToString();
 
@@ -224,10 +242,98 @@ public sealed class LinuxAutostartService : IAutostartService
                 .ToString();
 
             WriteDesktopFileIfChanged(_applicationDesktopFilePath, content);
+            EnsureUserIconsInstalled(_xdgDataHome);
         }
         catch (Exception ex)
         {
             Trace.TraceError($"Unable to update Pankin application desktop entry: {ex.Message}");
+        }
+    }
+
+    private static void EnsureUserIconsInstalled(string xdgDataHome)
+    {
+        if (string.IsNullOrWhiteSpace(xdgDataHome)) return;
+
+        var appDir = Environment.GetEnvironmentVariable("APPDIR");
+        var baseDir = AppContext.BaseDirectory;
+
+        var pngCandidates = BuildIconCandidates(
+            appDir,
+            baseDir,
+            Path.Combine("usr", "share", "icons", "hicolor", "256x256", "apps", "pankin.png"),
+            "pankin.png",
+            Path.Combine("Assets", "pankin-logo.png"));
+        var svgCandidates = BuildIconCandidates(
+            appDir,
+            baseDir,
+            Path.Combine("usr", "share", "icons", "hicolor", "scalable", "apps", "pankin.svg"),
+            "pankin.svg",
+            Path.Combine("Assets", "pankin-logo.svg"));
+
+        CopyIconIfChanged(
+            FindFirstExistingFile(pngCandidates),
+            Path.Combine(xdgDataHome, "icons", "hicolor", "256x256", "apps", "pankin.png"));
+        CopyIconIfChanged(
+            FindFirstExistingFile(svgCandidates),
+            Path.Combine(xdgDataHome, "icons", "hicolor", "scalable", "apps", "pankin.svg"));
+    }
+
+    private static IEnumerable<string> BuildIconCandidates(
+        string? appDir,
+        string baseDir,
+        string appDirRelativeHicolorPath,
+        string appDirRootFileName,
+        string baseDirAssetRelativePath)
+    {
+        if (!string.IsNullOrWhiteSpace(appDir))
+        {
+            yield return Path.Combine(appDir, appDirRelativeHicolorPath);
+            yield return Path.Combine(appDir, appDirRootFileName);
+        }
+
+        if (!string.IsNullOrWhiteSpace(baseDir))
+        {
+            yield return Path.Combine(baseDir, baseDirAssetRelativePath);
+        }
+    }
+
+    private static string? FindFirstExistingFile(IEnumerable<string> candidates)
+    {
+        foreach (var candidate in candidates)
+        {
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static void CopyIconIfChanged(string? sourcePath, string targetPath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath)) return;
+
+        try
+        {
+            var srcInfo = new FileInfo(sourcePath);
+            if (!srcInfo.Exists) return;
+
+            if (File.Exists(targetPath) && new FileInfo(targetPath).Length == srcInfo.Length)
+            {
+                return;
+            }
+
+            var targetDir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrWhiteSpace(targetDir) && !Directory.Exists(targetDir))
+            {
+                Directory.CreateDirectory(targetDir);
+            }
+
+            File.Copy(sourcePath, targetPath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Pankin][LinuxAutostartService] Failed to install user icon '{targetPath}': {ex.Message}");
         }
     }
 }

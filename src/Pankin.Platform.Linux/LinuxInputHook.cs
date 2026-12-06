@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Pankin.Core.Abstractions;
 using Pankin.Core.Gestures;
+using Pankin.Core.Modules.Hosting;
 using Pankin.Core.Selection;
 using SharpHook;
 using SharpHook.Native;
@@ -33,7 +34,8 @@ public sealed class LinuxInputHook : IGlobalInputHook
     private volatile bool _isRunning;
     private bool _isDisposed;
 
-    private long _lastTriggerMs;
+    private readonly object _triggerLock = new();
+    private readonly Dictionary<GlobalHotkeyAction, long> _lastTriggerByAction = new();
 
     private readonly object _gnomeRegLock = new();
 
@@ -136,6 +138,9 @@ public sealed class LinuxInputHook : IGlobalInputHook
             _hook.MouseDragged += OnMouseDragged;
 
             _hookTask = _hook.RunAsync();
+            _ = _hookTask.ContinueWith(
+                t => Console.Error.WriteLine($"[Pankin][LinuxInputHook] Global hook faulted: {t.Exception?.GetBaseException().Message}"),
+                TaskContinuationOptions.OnlyOnFaulted);
         }
         catch (Exception ex)
         {
@@ -221,25 +226,48 @@ public sealed class LinuxInputHook : IGlobalInputHook
         }
     }
 
-    private void DispatchCommandString(string cmd)
+    private bool TryAcquireTriggerSlot(GlobalHotkeyAction action, int cooldownMs = 280)
     {
         var now = Environment.TickCount64;
-        if (now - _lastTriggerMs < 280) return;
-        _lastTriggerMs = now;
+        lock (_triggerLock)
+        {
+            if (_lastTriggerByAction.TryGetValue(action, out var lastMs) && now - lastMs < cooldownMs)
+            {
+                return false;
+            }
 
+            _lastTriggerByAction[action] = now;
+            return true;
+        }
+    }
+
+    private void DispatchCommandString(string cmd)
+    {
         switch (cmd)
         {
             case "ToggleLauncher":
-                HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.ToggleLauncher, _rawLauncherHotkey));
+                if (TryAcquireTriggerSlot(GlobalHotkeyAction.ToggleLauncher))
+                {
+                    HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.ToggleLauncher, _rawLauncherHotkey));
+                }
                 break;
             case "ToggleClipboard":
-                HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.ToggleClipboard, _rawClipboardHotkey));
+                if (TryAcquireTriggerSlot(GlobalHotkeyAction.ToggleClipboard))
+                {
+                    HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.ToggleClipboard, _rawClipboardHotkey));
+                }
                 break;
             case "ToggleSuperPanel":
-                HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.ToggleSuperPanel, _rawSuperPanelHotkey));
+                if (TryAcquireTriggerSlot(GlobalHotkeyAction.ToggleSuperPanel))
+                {
+                    HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.ToggleSuperPanel, _rawSuperPanelHotkey));
+                }
                 break;
             case "OpenSettings":
-                HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.OpenSettings, "Alt+,"));
+                if (TryAcquireTriggerSlot(GlobalHotkeyAction.OpenSettings))
+                {
+                    HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.OpenSettings, "Alt+,"));
+                }
                 break;
         }
     }
@@ -276,7 +304,7 @@ public sealed class LinuxInputHook : IGlobalInputHook
             var clipboardBinding = _parsedClipboardHotkey?.GnomeBinding ?? "<Alt>v";
             var superPanelBinding = _parsedSuperPanelHotkey?.GnomeBinding ?? "<Alt>s";
 
-            var existing = RunGsettings("get org.gnome.settings-daemon.plugins.media-keys custom-keybindings") ?? "[]";
+            var existing = RunGsettings("get", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings") ?? "[]";
             var slots = new (string Path, string Name, string Cmd, string Key)[]
             {
                 ("/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/pankin-launcher/", "Pankin Launcher", "ToggleLauncher", launcherBinding),
@@ -296,7 +324,7 @@ public sealed class LinuxInputHook : IGlobalInputHook
                 // 清理旧版本遗留或多余的 pankin 快捷键条目（如曾用的 pankin-clipboard2），避免抢占系统与终端快捷键
                 if (p.Contains("/pankin-", StringComparison.OrdinalIgnoreCase) && !validPaths.Contains(p))
                 {
-                    RunGsettings($"reset-recursively org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{p}");
+                    RunGsettings("reset-recursively", $"org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{p}");
                     continue;
                 }
 
@@ -315,7 +343,7 @@ public sealed class LinuxInputHook : IGlobalInputHook
             }
 
             var arrayLiteral = "[" + string.Join(", ", pathsList.Select(p => $"'{p}'")) + "]";
-            RunGsettings($"set org.gnome.settings-daemon.plugins.media-keys custom-keybindings \"{arrayLiteral}\"");
+            RunGsettings("set", "org.gnome.settings-daemon.plugins.media-keys", "custom-keybindings", arrayLiteral);
 
             foreach (var slot in slots)
             {
@@ -332,30 +360,36 @@ public sealed class LinuxInputHook : IGlobalInputHook
     private static void ConfigureSingleGnomeShortcut(string path, string name, string command, string binding)
     {
         var schemaWithPath = $"org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{path}";
-        var escapedCommand = command.Replace("\"", "\\\"");
-        RunGsettings($"set {schemaWithPath} name \"{name}\"");
-        RunGsettings($"set {schemaWithPath} command \"{escapedCommand}\"");
-        RunGsettings($"set {schemaWithPath} binding \"{binding}\"");
+        RunGsettings("set", schemaWithPath, "name", name);
+        RunGsettings("set", schemaWithPath, "command", command);
+        RunGsettings("set", schemaWithPath, "binding", binding);
     }
 
-    private static string? RunGsettings(string arguments)
+    private static string? RunGsettings(params string[] args)
     {
         Process? proc = null;
         try
         {
-            proc = Process.Start(new ProcessStartInfo
+            var psi = new ProcessStartInfo
             {
                 FileName = "gsettings",
-                Arguments = arguments,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true
-            });
+            };
+            foreach (var arg in args)
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
+            ProcessEnvironmentHelper.StripAppImageEnvironment(psi);
+            proc = Process.Start(psi);
             if (proc == null) return null;
 
             var readTask = proc.StandardOutput.ReadToEndAsync();
-            if (proc.WaitForExit(1500) && readTask.Wait(200))
+            var errTask = proc.StandardError.ReadToEndAsync();
+            if (proc.WaitForExit(1500) && Task.WaitAll([readTask, errTask], 200))
             {
                 return proc.ExitCode == 0 ? readTask.Result.Trim() : null;
             }
@@ -401,13 +435,11 @@ public sealed class LinuxInputHook : IGlobalInputHook
     {
         var key = e.Data.KeyCode;
         var mask = e.RawEvent.Mask;
-        var now = Environment.TickCount64;
 
         if (Matches(mask, key, _parsedLauncherHotkey))
         {
-            if (now - _lastTriggerMs >= 280)
+            if (TryAcquireTriggerSlot(GlobalHotkeyAction.ToggleLauncher))
             {
-                _lastTriggerMs = now;
                 HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.ToggleLauncher, _rawLauncherHotkey));
             }
             return;
@@ -415,9 +447,8 @@ public sealed class LinuxInputHook : IGlobalInputHook
 
         if (Matches(mask, key, _parsedClipboardHotkey))
         {
-            if (now - _lastTriggerMs >= 280)
+            if (TryAcquireTriggerSlot(GlobalHotkeyAction.ToggleClipboard))
             {
-                _lastTriggerMs = now;
                 HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.ToggleClipboard, _rawClipboardHotkey));
             }
             return;
@@ -425,9 +456,8 @@ public sealed class LinuxInputHook : IGlobalInputHook
 
         if (Matches(mask, key, _parsedSuperPanelHotkey))
         {
-            if (now - _lastTriggerMs >= 280)
+            if (TryAcquireTriggerSlot(GlobalHotkeyAction.ToggleSuperPanel))
             {
-                _lastTriggerMs = now;
                 HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.ToggleSuperPanel, _rawSuperPanelHotkey));
             }
             return;
@@ -437,11 +467,11 @@ public sealed class LinuxInputHook : IGlobalInputHook
         bool isAlt = (mask & (ModifierMask.LeftAlt | ModifierMask.RightAlt)) != 0;
         bool isCtrl = (mask & (ModifierMask.LeftCtrl | ModifierMask.RightCtrl)) != 0;
         bool isShift = (mask & (ModifierMask.LeftShift | ModifierMask.RightShift)) != 0;
-        if (key == KeyCode.VcComma && isAlt && !isCtrl && !isShift)
+        bool isMeta = (mask & (ModifierMask.LeftMeta | ModifierMask.RightMeta)) != 0;
+        if (key == KeyCode.VcComma && isAlt && !isCtrl && !isShift && !isMeta)
         {
-            if (now - _lastTriggerMs >= 280)
+            if (TryAcquireTriggerSlot(GlobalHotkeyAction.OpenSettings))
             {
-                _lastTriggerMs = now;
                 HotkeyTriggered?.Invoke(this, new GlobalHotkeyEventArgs(GlobalHotkeyAction.OpenSettings, "Alt+,"));
             }
         }

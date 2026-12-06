@@ -20,24 +20,42 @@ public sealed class UpdateService : IUpdateService, IDisposable
     private readonly string _directory;
     private readonly Func<bool> _automatic;
     private readonly Action<string> _openReleaseUrlOrInstall;
+    private readonly Func<UpdateInstallRequest, bool>? _installHandler;
+    private readonly Action<DateTimeOffset>? _onLastCheckedChanged;
+    private readonly Func<string?>? _getIgnoredVersion;
+    private readonly Action<string?>? _setIgnoredVersion;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationToken _lifetimeToken;
+    private readonly object _cancelSync = new();
     private readonly Timer? _timer;
 
+    private static readonly JsonSerializerOptions ReadyMetaJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = true
+    };
+
+    private CancellationTokenSource? _downloadCts;
     private DateTimeOffset _retryAfter;
     private Uri? _assetUrl;
     private Uri? _sumsUrl;
     private string? _readyPath;
+    private string? _ignoredVersion;
     private bool _disposed;
     private UpdateStep _activeStep;
 
     public string CurrentVersion { get; }
+    public UpdateRuntimeKind RuntimeKind { get; }
     public UpdateState State { get; private set; } = UpdateState.Idle;
     public UpdateStep? FailedStep { get; private set; }
     public UpdateRelease? Latest { get; private set; }
     public double DownloadProgress { get; private set; }
     public string? Error { get; private set; }
     public DateTimeOffset? LastChecked { get; private set; }
+    public string? IgnoredVersion => _getIgnoredVersion?.Invoke() ?? _ignoredVersion;
+    public string? ReadyPackagePath => _readyPath;
+    public bool HasDownloadablePackage => _assetUrl != null || !string.IsNullOrEmpty(_readyPath);
 
     public event EventHandler? Changed;
 
@@ -49,12 +67,26 @@ public sealed class UpdateService : IUpdateService, IDisposable
         Uri? customSource = null,
         HttpMessageHandler? handler = null,
         HttpClient? client = null,
-        bool enablePeriodicCheck = false)
+        bool enablePeriodicCheck = false,
+        UpdateRuntimeKind runtimeKind = UpdateRuntimeKind.AppImage,
+        Func<UpdateInstallRequest, bool>? installHandler = null,
+        DateTimeOffset? initialLastChecked = null,
+        Action<DateTimeOffset>? onLastCheckedChanged = null,
+        Func<string?>? getIgnoredVersion = null,
+        Action<string?>? setIgnoredVersion = null)
     {
         CurrentVersion = currentVersion;
+        RuntimeKind = runtimeKind;
+        _lifetimeToken = _lifetime.Token;
         _directory = Path.Combine(dataDirectory ?? Path.Combine(Path.GetTempPath(), "pankin"), "updates");
         _automatic = automatic ?? (() => false);
         _openReleaseUrlOrInstall = openReleaseUrlOrInstall ?? (_ => { });
+        _installHandler = installHandler;
+        LastChecked = initialLastChecked;
+        _onLastCheckedChanged = onLastCheckedChanged;
+        _getIgnoredVersion = getIgnoredVersion;
+        _setIgnoredVersion = setIgnoredVersion;
+        _ignoredVersion = getIgnoredVersion?.Invoke();
         _source = customSource ?? DefaultSource;
 
         if (client != null)
@@ -84,6 +116,11 @@ public sealed class UpdateService : IUpdateService, IDisposable
             _http.DefaultRequestHeaders.UserAgent.ParseAdd("Pankin/" + currentVersion);
         }
 
+        if (!_http.DefaultRequestHeaders.Contains("Accept"))
+        {
+            _http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        }
+
         if (enablePeriodicCheck)
         {
             _timer = new Timer(_ => _ = TickAsync(), null, TimeSpan.FromMinutes(1), TimeSpan.FromHours(24));
@@ -108,7 +145,10 @@ public sealed class UpdateService : IUpdateService, IDisposable
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
-    public async Task CheckAsync(CancellationToken cancellationToken = default)
+    public Task CheckAsync(CancellationToken cancellationToken = default) =>
+        CheckAsync(userInitiated: false, cancellationToken);
+
+    public async Task CheckAsync(bool userInitiated, CancellationToken cancellationToken = default)
     {
         if (_disposed || !await _gate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
             return;
@@ -118,16 +158,24 @@ public sealed class UpdateService : IUpdateService, IDisposable
         {
             if (DateTimeOffset.UtcNow < _retryAfter)
             {
+                _activeStep = UpdateStep.Check;
                 SetState(UpdateState.Failed, "网络请求受限，请稍后重试");
                 return;
             }
 
             _activeStep = UpdateStep.Check;
+            var checkedAt = DateTimeOffset.UtcNow;
+            LastChecked = checkedAt;
+            _onLastCheckedChanged?.Invoke(checkedAt);
             SetState(UpdateState.Checking);
-            LastChecked = DateTimeOffset.UtcNow;
 
-            using var response = await GetAsync(_source, linkedCancel.Token).ConfigureAwait(false);
-            var jsonString = await response.Content.ReadAsStringAsync(linkedCancel.Token).ConfigureAwait(false);
+            string jsonString;
+            using (var checkTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+            using (var checkRequestCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCancel.Token, checkTimeoutCts.Token))
+            {
+                using var response = await GetAsync(_source, checkRequestCts.Token).ConfigureAwait(false);
+                jsonString = await response.Content.ReadAsStringAsync(checkRequestCts.Token).ConfigureAwait(false);
+            }
 
             using var doc = JsonDocument.Parse(jsonString);
             var root = doc.RootElement;
@@ -150,6 +198,16 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 return;
             }
 
+            string? ignored = IgnoredVersion;
+            if (!userInitiated &&
+                !string.IsNullOrWhiteSpace(ignored) &&
+                string.Equals(ignored.Trim().TrimStart('v', 'V'), version, StringComparison.OrdinalIgnoreCase))
+            {
+                Latest = null;
+                SetState(UpdateState.UpToDate);
+                return;
+            }
+
             string body = root.TryGetProperty("body", out var bodyProp) ? bodyProp.GetString() ?? "" : "";
             var published = root.TryGetProperty("published_at", out var pubProp) && pubProp.TryGetDateTimeOffset(out var pubDate)
                 ? pubDate
@@ -159,25 +217,18 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 : _source.AbsoluteUri;
 
             long packageSize = 0;
-            // 扫描资产中的安装包或校验码
+            string? selectedAssetName = null;
+            // 扫描资产中的安装包或校验码（按运行形态筛选）
             if (root.TryGetProperty("assets", out var assetsProp) && assetsProp.ValueKind == JsonValueKind.Array)
             {
                 var files = assetsProp.EnumerateArray().ToArray();
-                // 优先查找 Linux AppImage / deb / tar.gz 或测试包
-                var package = files.FirstOrDefault(f =>
-                {
-                    var name = f.GetProperty("name").GetString() ?? "";
-                    return name.Contains(version, StringComparison.OrdinalIgnoreCase) &&
-                           (name.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase) ||
-                            name.EndsWith(".deb", StringComparison.OrdinalIgnoreCase) ||
-                            name.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) ||
-                            name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
-                });
+                var package = SelectPackageAsset(files, version, RuntimeKind);
 
-                if (package.ValueKind != JsonValueKind.Undefined)
+                if (package is { ValueKind: not JsonValueKind.Undefined } pkg)
                 {
-                    if (package.TryGetProperty("size", out var sizeElem)) packageSize = sizeElem.GetInt64();
-                    if (package.TryGetProperty("browser_download_url", out var downUrl))
+                    if (pkg.TryGetProperty("name", out var nameElem)) selectedAssetName = nameElem.GetString();
+                    if (pkg.TryGetProperty("size", out var sizeElem)) packageSize = sizeElem.GetInt64();
+                    if (pkg.TryGetProperty("browser_download_url", out var downUrl))
                     {
                         _assetUrl = ValidateUrl(downUrl.GetString()!);
                     }
@@ -185,7 +236,7 @@ public sealed class UpdateService : IUpdateService, IDisposable
 
                 var sumsFile = files.FirstOrDefault(f =>
                 {
-                    var name = f.GetProperty("name").GetString() ?? "";
+                    var name = f.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
                     return name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) ||
                            name.Equals("checksums.txt", StringComparison.OrdinalIgnoreCase);
                 });
@@ -205,6 +256,17 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 SizeBytes: packageSize,
                 PageUrl: pageUrl,
                 Details: structuredNotes);
+
+            if (!string.IsNullOrEmpty(selectedAssetName) &&
+                TryReadVerifiedReadyPackage(version, selectedAssetName, packageSize, out _, out string? verifiedPath) &&
+                verifiedPath != null)
+            {
+                _readyPath = verifiedPath;
+                EnsureExecutablePermissions(_readyPath);
+                DownloadProgress = 1.0;
+                SetState(UpdateState.Ready);
+                return;
+            }
 
             SetState(UpdateState.Available);
 
@@ -245,8 +307,11 @@ public sealed class UpdateService : IUpdateService, IDisposable
         }
         catch (OperationCanceledException)
         {
-            SetState(linkedCancel.IsCancellationRequested ? UpdateState.Available : UpdateState.Failed,
-                linkedCancel.IsCancellationRequested ? null : "下载更新超时");
+            if (!_disposed && !_lifetimeToken.IsCancellationRequested)
+            {
+                DownloadProgress = 0;
+                SetState(UpdateState.Available);
+            }
         }
         catch (Exception ex)
         {
@@ -258,12 +323,59 @@ public sealed class UpdateService : IUpdateService, IDisposable
         }
     }
 
+    public void CancelDownload()
+    {
+        CancellationTokenSource? cts;
+        lock (_cancelSync)
+        {
+            cts = _downloadCts;
+        }
+
+        try
+        {
+            cts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    public void IgnoreCurrentRelease()
+    {
+        if (_disposed || Latest == null) return;
+
+        string versionToIgnore = Latest.Version;
+        _setIgnoredVersion?.Invoke(versionToIgnore);
+        _ignoredVersion = versionToIgnore;
+        Latest = null;
+        _readyPath = null;
+        _assetUrl = null;
+        _sumsUrl = null;
+        DownloadProgress = 0;
+        SetState(UpdateState.UpToDate);
+    }
+
+    public void ClearIgnoredVersion()
+    {
+        if (_disposed) return;
+
+        _setIgnoredVersion?.Invoke(null);
+        _ignoredVersion = null;
+    }
+
     private async Task DownloadCore(CancellationToken token)
     {
         _activeStep = UpdateStep.Download;
         if (DateTimeOffset.UtcNow < _retryAfter)
         {
             SetState(UpdateState.Failed, "网络请求受限，请稍后重试");
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(_readyPath) && File.Exists(_readyPath) && State == UpdateState.Ready)
+        {
+            DownloadProgress = 1.0;
+            SetState(UpdateState.Ready);
             return;
         }
 
@@ -283,10 +395,18 @@ public sealed class UpdateService : IUpdateService, IDisposable
         string target = Path.Combine(_directory, fileName);
         string partial = target + ".partial";
 
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        using var downloadCts = CancellationTokenSource.CreateLinkedTokenSource(token, timeoutCts.Token);
+        lock (_cancelSync)
+        {
+            _downloadCts = downloadCts;
+        }
+
         try
         {
-            using var checksumResponse = await GetAsync(_sumsUrl, token).ConfigureAwait(false);
-            string checksumText = await checksumResponse.Content.ReadAsStringAsync(token).ConfigureAwait(false);
+            var downloadToken = downloadCts.Token;
+            using var checksumResponse = await GetAsync(_sumsUrl, downloadToken).ConfigureAwait(false);
+            string checksumText = await checksumResponse.Content.ReadAsStringAsync(downloadToken).ConfigureAwait(false);
 
             var match = checksumText.Split('\n')
                 .Select(line => Regex.Match(line.Trim(), @"^([a-fA-F0-9]{64})\s+\*?(.+)$"))
@@ -299,7 +419,7 @@ public sealed class UpdateService : IUpdateService, IDisposable
 
             string expectedHash = match.Groups[1].Value;
 
-            if (File.Exists(target) && await ValidateChecksum(target, expectedHash, token).ConfigureAwait(false))
+            if (File.Exists(target) && await ValidateChecksum(target, expectedHash, downloadToken).ConfigureAwait(false))
             {
                 CacheReady(target, expectedHash);
                 return;
@@ -307,8 +427,8 @@ public sealed class UpdateService : IUpdateService, IDisposable
 
             if (File.Exists(target)) File.Delete(target);
 
-            using var assetResponse = await GetAsync(_assetUrl, token).ConfigureAwait(false);
-            await using (var input = await assetResponse.Content.ReadAsStreamAsync(token).ConfigureAwait(false))
+            using var assetResponse = await GetAsync(_assetUrl, downloadToken).ConfigureAwait(false);
+            await using (var input = await assetResponse.Content.ReadAsStreamAsync(downloadToken).ConfigureAwait(false))
             await using (var output = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
             {
                 byte[] buffer = new byte[65536];
@@ -317,9 +437,9 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 var watch = Stopwatch.StartNew();
                 int read;
 
-                while ((read = await input.ReadAsync(buffer, token).ConfigureAwait(false)) != 0)
+                while ((read = await input.ReadAsync(buffer, downloadToken).ConfigureAwait(false)) != 0)
                 {
-                    await output.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                    await output.WriteAsync(buffer.AsMemory(0, read), downloadToken).ConfigureAwait(false);
                     received += read;
 
                     double progress = Latest!.SizeBytes > 0 ? Math.Min(1.0, (double)received / Latest.SizeBytes) : 0;
@@ -333,7 +453,7 @@ public sealed class UpdateService : IUpdateService, IDisposable
                 }
             }
 
-            if (!await ValidateChecksum(partial, expectedHash, token).ConfigureAwait(false))
+            if (!await ValidateChecksum(partial, expectedHash, downloadToken).ConfigureAwait(false))
             {
                 throw new InvalidDataException("下载文件哈希校验失败");
             }
@@ -342,8 +462,28 @@ public sealed class UpdateService : IUpdateService, IDisposable
             EnsureExecutablePermissions(target);
             CacheReady(target, expectedHash);
         }
+        catch (OperationCanceledException)
+        {
+            if (timeoutCts.IsCancellationRequested && !token.IsCancellationRequested)
+            {
+                SetState(UpdateState.Failed, "下载更新超时");
+            }
+            else if (!_disposed && !_lifetimeToken.IsCancellationRequested)
+            {
+                DownloadProgress = 0;
+                SetState(UpdateState.Available);
+            }
+        }
         finally
         {
+            lock (_cancelSync)
+            {
+                if (ReferenceEquals(_downloadCts, downloadCts))
+                {
+                    _downloadCts = null;
+                }
+            }
+
             if (File.Exists(partial))
             {
                 try { File.Delete(partial); } catch { }
@@ -358,12 +498,28 @@ public sealed class UpdateService : IUpdateService, IDisposable
         _activeStep = UpdateStep.Install;
         try
         {
-            // 在 Linux 平台下无 Windows MSI 安装包：拉起浏览器打开 Release 页面并触发系统通知
-            string destination = !string.IsNullOrEmpty(_readyPath) && File.Exists(_readyPath)
+            string? packagePath = !string.IsNullOrEmpty(_readyPath) && File.Exists(_readyPath)
                 ? _readyPath
-                : (Latest?.PageUrl ?? "https://github.com/demgkp1/Pankin/releases");
+                : null;
+            string pageUrl = Latest?.PageUrl ?? "https://github.com/demgkp1/Pankin/releases/latest";
 
-            _openReleaseUrlOrInstall(destination);
+            var request = new UpdateInstallRequest(
+                RuntimeKind,
+                Latest?.Version ?? string.Empty,
+                packagePath,
+                pageUrl);
+
+            if (_installHandler != null)
+            {
+                if (!_installHandler(request))
+                {
+                    SetState(UpdateState.Failed, "启动更新安装程序失败，请点击查看发布页手动下载");
+                }
+            }
+            else
+            {
+                _openReleaseUrlOrInstall(request.PackagePath ?? request.ReleasePageUrl);
+            }
         }
         catch (Exception ex)
         {
@@ -386,6 +542,7 @@ public sealed class UpdateService : IUpdateService, IDisposable
     private void CacheReady(string path, string hash)
     {
         EnsureExecutablePermissions(path);
+        WriteReadyMetadata(path, hash);
         _readyPath = path;
         DownloadProgress = 1.0;
         SetState(UpdateState.Ready);
@@ -393,21 +550,187 @@ public sealed class UpdateService : IUpdateService, IDisposable
 
     private void RestoreReady()
     {
-        // 尝试恢复先前的下载完成状态
         try
         {
-            if (Directory.Exists(_directory))
+            if (!TryReadVerifiedReadyPackage(null, null, 0, out var meta, out string? packagePath) ||
+                meta == null ||
+                packagePath == null)
             {
-                var files = Directory.GetFiles(_directory);
-                if (files.Length > 0)
-                {
-                    _readyPath = files[0];
-                    EnsureExecutablePermissions(_readyPath);
-                }
+                return;
+            }
+
+            string? ignored = IgnoredVersion;
+            if (!string.IsNullOrWhiteSpace(ignored) &&
+                string.Equals(ignored.Trim().TrimStart('v', 'V'), meta.Version, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            _readyPath = packagePath;
+            EnsureExecutablePermissions(_readyPath);
+            Latest = new UpdateRelease(
+                Version: meta.Version,
+                Notes: meta.Notes ?? string.Empty,
+                PublishedAt: meta.PublishedAt,
+                SizeBytes: meta.SizeBytes,
+                PageUrl: meta.PageUrl ?? string.Empty,
+                Details: ReleaseNotesCatalog.ParseMarkdown(meta.Notes ?? string.Empty, meta.Version, meta.PublishedAt));
+            DownloadProgress = 1.0;
+            State = UpdateState.Ready;
+        }
+        catch
+        {
+        }
+    }
+
+    private string ReadyMetadataPath => Path.Combine(_directory, "ready.meta.json");
+
+    private void WriteReadyMetadata(string packagePath, string sha256)
+    {
+        try
+        {
+            Directory.CreateDirectory(_directory);
+            var meta = new ReadyPackageMetadata(
+                Version: Latest?.Version ?? string.Empty,
+                AssetName: Path.GetFileName(packagePath),
+                Sha256: sha256.ToLowerInvariant(),
+                PageUrl: Latest?.PageUrl ?? string.Empty,
+                Notes: Latest?.Notes ?? string.Empty,
+                PublishedAt: Latest?.PublishedAt ?? DateTimeOffset.UtcNow,
+                SizeBytes: Latest is { SizeBytes: > 0 } ? Latest.SizeBytes : new FileInfo(packagePath).Length);
+
+            string tempPath = ReadyMetadataPath + ".tmp";
+            string json = JsonSerializer.Serialize(meta, ReadyMetaJsonOptions);
+            File.WriteAllText(tempPath, json);
+            File.Move(tempPath, ReadyMetadataPath, overwrite: true);
+        }
+        catch
+        {
+        }
+    }
+
+    private bool TryReadVerifiedReadyPackage(
+        string? expectedVersion,
+        string? expectedAssetName,
+        long expectedSizeBytes,
+        out ReadyPackageMetadata? metadata,
+        out string? packagePath)
+    {
+        metadata = null;
+        packagePath = null;
+
+        try
+        {
+            if (!File.Exists(ReadyMetadataPath))
+            {
+                return false;
+            }
+
+            string json = File.ReadAllText(ReadyMetadataPath);
+            var meta = JsonSerializer.Deserialize<ReadyPackageMetadata>(json, ReadyMetaJsonOptions);
+            if (meta == null ||
+                string.IsNullOrWhiteSpace(meta.Version) ||
+                !VersionCompare.IsValid(meta.Version) ||
+                VersionCompare.CompareVersions(meta.Version, CurrentVersion) <= 0 ||
+                string.IsNullOrWhiteSpace(meta.AssetName) ||
+                string.IsNullOrWhiteSpace(meta.Sha256))
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(expectedVersion) &&
+                VersionCompare.CompareVersions(meta.Version, expectedVersion) != 0)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(expectedAssetName) &&
+                !string.Equals(meta.AssetName, expectedAssetName, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string safeAssetName = Path.GetFileName(meta.AssetName);
+            if (!string.Equals(safeAssetName, meta.AssetName, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            string candidatePath = Path.Combine(_directory, safeAssetName);
+            if (!File.Exists(candidatePath))
+            {
+                return false;
+            }
+
+            long actualLength = new FileInfo(candidatePath).Length;
+            if ((meta.SizeBytes > 0 && actualLength != meta.SizeBytes) ||
+                (expectedSizeBytes > 0 && actualLength != expectedSizeBytes))
+            {
+                return false;
+            }
+
+            using var stream = File.OpenRead(candidatePath);
+            var hashBytes = SHA256.HashData(stream);
+            if (!Convert.ToHexString(hashBytes).Equals(meta.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            metadata = meta;
+            packagePath = candidatePath;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static JsonElement? SelectPackageAsset(JsonElement[] files, string version, UpdateRuntimeKind runtimeKind)
+    {
+        string[] extensions = runtimeKind switch
+        {
+            UpdateRuntimeKind.DebianPackage => [".deb", ".AppImage", ".tar.gz"],
+            UpdateRuntimeKind.AppImage => [".AppImage", ".deb", ".tar.gz", ".exe"],
+            UpdateRuntimeKind.Development => [".AppImage", ".deb", ".tar.gz", ".exe"],
+            _ => [".AppImage", ".deb", ".tar.gz", ".exe"]
+        };
+
+        foreach (var ext in extensions)
+        {
+            var versioned = files.FirstOrDefault(f =>
+            {
+                var name = f.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                return name.Contains(version, StringComparison.OrdinalIgnoreCase) &&
+                       name.EndsWith(ext, StringComparison.OrdinalIgnoreCase);
+            });
+            if (versioned.ValueKind != JsonValueKind.Undefined)
+            {
+                return versioned;
+            }
+
+            var fallback = files.FirstOrDefault(f =>
+            {
+                var name = f.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                return name.EndsWith(ext, StringComparison.OrdinalIgnoreCase);
+            });
+            if (fallback.ValueKind != JsonValueKind.Undefined)
+            {
+                return fallback;
             }
         }
-        catch { }
+
+        return null;
     }
+
+    private sealed record ReadyPackageMetadata(
+        string Version,
+        string AssetName,
+        string Sha256,
+        string PageUrl,
+        string Notes,
+        DateTimeOffset PublishedAt,
+        long SizeBytes);
 
     private static void EnsureExecutablePermissions(string path)
     {

@@ -1,12 +1,15 @@
 using Pankin.Core.Selection;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Markup.Xaml;
 using Avalonia.Media.Imaging;
@@ -14,6 +17,7 @@ using Avalonia.Platform;
 using Avalonia.Threading;
 using Pankin.Core.Abstractions;
 using Pankin.Core.Modules.Hosting;
+using Pankin.Core.Updates;
 using Pankin.Platform.Linux;
 using Pankin.Desktop.Services;
 using Pankin.Desktop.ViewModels;
@@ -44,10 +48,16 @@ public partial class App : Application
     private SuperPanelViewModel? _superPanelVm;
     private SettingsViewModel? _settingsVm;
 
-    private long _lastWindowActionMs;
+    private long _lastMainToggleMs;
+    private long _lastClipboardToggleMs;
+    private long _lastSuperPanelShowMs;
+    private long _lastSettingsShowMs;
+    private long _panelActivationGeneration;
     private long _mainWindowShownMs;
     private long _clipboardWindowShownMs;
     private long _superPanelWindowShownMs;
+    private readonly object _updateNotifyLock = new();
+    private string? _notifiedUpdateVersion;
 
     public override void Initialize()
     {
@@ -62,6 +72,7 @@ public partial class App : Application
             desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             desktop.Exit += (_, _) =>
             {
+                IsShuttingDown = true;
                 try
                 {
                     _ipcCts?.Cancel();
@@ -70,6 +81,7 @@ public partial class App : Application
                 {
                     // Ignore cancellation race during exit
                 }
+                DesktopAppContext.Instance.Dispose();
                 SingleInstanceCoordinator.Release();
             };
 
@@ -114,7 +126,7 @@ public partial class App : Application
                     {
                         ct.ThrowIfCancellationRequested();
                         return await Dispatcher.UIThread.InvokeAsync(() =>
-                            _mainWindow.Clipboard?.GetTextAsync() ?? Task.FromResult<string?>(null));
+                            _mainWindow.Clipboard?.TryGetTextAsync() ?? Task.FromResult<string?>(null));
                     },
                     async (text, ct) =>
                     {
@@ -129,6 +141,7 @@ public partial class App : Application
             ApplyAppearance(DesktopAppContext.Instance.SettingsStore.Current.General);
             DesktopAppContext.Instance.SettingsStore.Changed += (_, s) =>
             {
+                DesktopAppContext.Instance.SystemTray.SetVisible(s.General.ShowTrayIcon);
                 Dispatcher.UIThread.Post(() => ApplyAppearance(s.General));
             };
             this.ActualThemeVariantChanged += (_, _) => ApplyAppearance(DesktopAppContext.Instance.SettingsStore.Current.General);
@@ -138,6 +151,9 @@ public partial class App : Application
             _mainVm.RequestOpenClipboard += () => ToggleClipboardWindow(bypassThrottle: true);
             _mainVm.RequestOpenSettings += tabIndex => ShowSettings(tabIndex, bypassThrottle: true);
             _mainVm.RequestOpenSuperPanel += (text, mode) => ShowSuperPanel(text, mode: mode, bypassThrottle: true);
+            _mainVm.OpenUpdateSettings = () => ShowSettings(10);
+            _mainVm.RefreshUpdateStatus(DesktopAppContext.Instance.UpdateService.State, DesktopAppContext.Instance.UpdateService.Latest);
+            DesktopAppContext.Instance.RequestShutdown = ExitApplication;
 
             _clipboardVm.RequestHideWindow += () => _clipboardWindow.Hide();
             _clipboardVm.RequestSendToLauncher += text =>
@@ -149,10 +165,11 @@ public partial class App : Application
                     {
                         ToggleMainWindow(bypassThrottle: true);
                     }
-                    else
+                    else if (_mainWindow != null)
                     {
-                        _mainWindow?.Activate();
-                        _mainWindow?.FocusSearchInput();
+                        Interlocked.Increment(ref _panelActivationGeneration);
+                        SurfaceWindow(_mainWindow);
+                        _mainWindow.FocusSearchInput();
                     }
                 });
             };
@@ -164,7 +181,7 @@ public partial class App : Application
             RegisterGlobalWindowKeyHandlers();
 
             // 挂载托盘图标
-            SetupTrayIcon(desktop, appIcon);
+            SetupTrayIcon();
 
             // 监听全局输入钩子事件
             WireGlobalInputHooks();
@@ -192,8 +209,7 @@ public partial class App : Application
             {
                 case LaunchCommand.Show:
                 case LaunchCommand.Toggle:
-                    _mainWindow.Show();
-                    _mainWindow.Activate();
+                    SurfaceWindow(_mainWindow);
                     _mainWindow.FocusSearchInput();
                     _mainWindowShownMs = Environment.TickCount64;
                     break;
@@ -280,13 +296,19 @@ public partial class App : Application
                     try
                     {
                         await Task.Delay(3000).ConfigureAwait(false);
-                        await DesktopAppContext.Instance.UpdateService.CheckAsync(System.Threading.CancellationToken.None).ConfigureAwait(false);
+                        await DesktopAppContext.Instance.UpdateService.CheckAsync(userInitiated: false, System.Threading.CancellationToken.None).ConfigureAwait(false);
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[Pankin] Failed to check updates on startup: {ex}");
+                    }
                 });
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Pankin] Failed to initialize desktop context: {ex}");
+        }
     }
 
     private void RegisterGlobalWindowKeyHandlers()
@@ -322,8 +344,7 @@ public partial class App : Application
             return;
         }
 
-        bool isAlt = e.KeyModifiers.HasFlag(KeyModifiers.Alt);
-        if (isAlt && (e.Key == Key.OemComma || e.Key == Key.OemPeriod))
+        if (e.KeyModifiers == KeyModifiers.Alt && e.Key == Key.OemComma)
         {
             ShowSettings();
             e.Handled = true;
@@ -367,73 +388,223 @@ public partial class App : Application
         return false;
     }
 
-    private void SetupTrayIcon(IClassicDesktopStyleApplicationLifetime desktop, WindowIcon appIcon)
+    private const int TrayMenuLauncherId = 1;
+    private const int TrayMenuClipboardId = 2;
+    private const int TrayMenuSuperPanelId = 3;
+    private const int TrayMenuSeparator1Id = 4;
+    private const int TrayMenuSettingsId = 5;
+    private const int TrayMenuCheckUpdateId = 6;
+    private const int TrayMenuRescanAppsId = 7;
+    private const int TrayMenuSeparator2Id = 8;
+    private const int TrayMenuExitId = 9;
+
+    private void SetupTrayIcon()
     {
-        var menu = new NativeMenu();
+        const string defaultTooltip = "Pankin - Linux 桌面效率工具";
 
-        var itemLauncher = new NativeMenuItem("主启动器");
-        itemLauncher.Click += (_, _) => ToggleMainWindow();
-        menu.Add(itemLauncher);
+        IReadOnlyList<SystemTrayMenuItem> menuItems =
+        [
+            new SystemTrayMenuItem(TrayMenuLauncherId, "打开启动器"),
+            new SystemTrayMenuItem(TrayMenuClipboardId, "剪贴板历史"),
+            new SystemTrayMenuItem(TrayMenuSuperPanelId, "超级面板 & AI 对话"),
+            new SystemTrayMenuItem(TrayMenuSeparator1Id, string.Empty, IsSeparator: true),
+            new SystemTrayMenuItem(TrayMenuSettingsId, "系统设置 (Alt+,)"),
+            new SystemTrayMenuItem(TrayMenuCheckUpdateId, "检查更新"),
+            new SystemTrayMenuItem(TrayMenuRescanAppsId, "重新扫描桌面应用"),
+            new SystemTrayMenuItem(TrayMenuSeparator2Id, string.Empty, IsSeparator: true),
+            new SystemTrayMenuItem(TrayMenuExitId, "退出 Pankin")
+        ];
 
-        var itemClipboard = new NativeMenuItem("剪贴板历史");
-        itemClipboard.Click += (_, _) => ToggleClipboardWindow();
-        menu.Add(itemClipboard);
+        var systemTray = DesktopAppContext.Instance.SystemTray;
+        var pixmap = LoadTrayIconPixmap();
+        var isVisible = DesktopAppContext.Instance.SettingsStore.Current.General.ShowTrayIcon;
 
-        var itemSuper = new NativeMenuItem("超级面板 & AI 对话");
-        itemSuper.Click += (_, _) => ShowSuperPanel();
-        menu.Add(itemSuper);
-
-        var itemSettings = new NativeMenuItem("系统设置 (Alt+,)");
-        itemSettings.Click += (_, _) => ShowSettings();
-        menu.Add(itemSettings);
-
-        var itemUpdate = new NativeMenuItem("检查更新");
-        itemUpdate.Click += async (_, _) =>
-        {
-            ShowSettings(10);
-            await DesktopAppContext.Instance.UpdateService.CheckAsync(System.Threading.CancellationToken.None);
-        };
-        menu.Add(itemUpdate);
-
-        menu.Add(new NativeMenuItemSeparator());
-
-        var itemScan = new NativeMenuItem("重新扫描桌面应用");
-        itemScan.Click += async (_, _) =>
-        {
-            await DesktopAppContext.Instance.AppScanner.ScanAppsAsync();
-            _mainVm?.LoadDefaultApps();
-        };
-        menu.Add(itemScan);
-
-        menu.Add(new NativeMenuItemSeparator());
-
-        var itemExit = new NativeMenuItem("退出 Pankin");
-        itemExit.Click += (_, _) => ShutdownGracefully();
-        menu.Add(itemExit);
-
-        var trayIcon = new TrayIcon
-        {
-            Icon = CreateTrayIcon(appIcon),
-            ToolTipText = "Pankin - Linux 桌面效率工具",
-            IsVisible = true,
-            Menu = menu
-        };
-        trayIcon.Clicked += (_, _) => ToggleMainWindow();
-
-        var trayIcons = new TrayIcons { trayIcon };
-        TrayIcon.SetIcons(this, trayIcons);
+        systemTray.Activated += (_, _) => ToggleMainWindow(bypassThrottle: true);
+        systemTray.MenuItemClicked += (_, id) => Dispatcher.UIThread.Post(() => HandleTrayMenuClick(id));
 
         DesktopAppContext.Instance.UpdateService.Changed += (_, _) =>
         {
-            Dispatcher.UIThread.Post(() =>
+            var update = DesktopAppContext.Instance.UpdateService;
+            var state = update.State;
+            var latest = update.Latest;
+
+            if (state is UpdateState.Available or UpdateState.Ready && latest != null)
             {
-                var update = DesktopAppContext.Instance.UpdateService;
-                if (update.State is Pankin.Core.Updates.UpdateState.Available or Pankin.Core.Updates.UpdateState.Ready)
+                var tooltip = $"Pankin - {string.Format(Pankin.Core.Localization.Strings.Get("Tray_UpdateReady"), latest.Version)}";
+                systemTray.SetToolTip("Pankin", tooltip);
+
+                bool shouldNotify = false;
+                if (!string.IsNullOrWhiteSpace(latest.Version))
                 {
-                    trayIcon.ToolTipText = $"Pankin - {string.Format(Pankin.Core.Localization.Strings.Get("Tray_UpdateReady"), update.Latest?.Version)}";
+                    lock (_updateNotifyLock)
+                    {
+                        if (!string.Equals(_notifiedUpdateVersion, latest.Version, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _notifiedUpdateVersion = latest.Version;
+                            shouldNotify = true;
+                        }
+                    }
                 }
-            });
+
+                if (shouldNotify)
+                {
+                    var ver = latest.Version.TrimStart('v', 'V');
+                    var body = state == UpdateState.Ready
+                        ? $"新版本 v{ver} 已准备就绪，打开设置即可更新。"
+                        : $"发现新版本 v{ver}，点击托盘或启动器徽章查看详情。";
+                    LinuxUpdateInstaller.SendDesktopNotification("Pankin 发现新版本", body);
+                }
+            }
+            else if (state is UpdateState.UpToDate or UpdateState.Idle)
+            {
+                systemTray.SetToolTip("Pankin", defaultTooltip);
+            }
+
+            Dispatcher.UIThread.Post(() => _mainVm?.RefreshUpdateStatus(state, latest));
         };
+
+        _ = StartSystemTrayAsync(systemTray, defaultTooltip, pixmap, menuItems, isVisible);
+    }
+
+    private static async Task StartSystemTrayAsync(
+        ISystemTrayService systemTray,
+        string tooltip,
+        SystemTrayIconPixmap? pixmap,
+        IReadOnlyList<SystemTrayMenuItem> menuItems,
+        bool isVisible)
+    {
+        try
+        {
+            await systemTray.StartAsync(
+                id: "pankin",
+                title: "Pankin",
+                tooltip: tooltip,
+                iconPixmap: pixmap,
+                menuItems: menuItems,
+                isVisible: isVisible).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Pankin] Failed to start system tray service: {ex}");
+        }
+    }
+
+    private void HandleTrayMenuClick(int id)
+    {
+        switch (id)
+        {
+            case TrayMenuLauncherId:
+                ToggleMainWindow(bypassThrottle: true);
+                break;
+            case TrayMenuClipboardId:
+                ToggleClipboardWindow(bypassThrottle: true);
+                break;
+            case TrayMenuSuperPanelId:
+                ShowSuperPanel(bypassThrottle: true);
+                break;
+            case TrayMenuSettingsId:
+                ShowSettings(bypassThrottle: true);
+                break;
+            case TrayMenuCheckUpdateId:
+                ShowSettings(10, bypassThrottle: true);
+                _ = CheckForUpdatesFromTrayAsync();
+                break;
+            case TrayMenuRescanAppsId:
+                _ = RescanAppsFromTrayAsync();
+                break;
+            case TrayMenuExitId:
+                ShutdownGracefully();
+                break;
+        }
+    }
+
+    private static async Task CheckForUpdatesFromTrayAsync()
+    {
+        try
+        {
+            await DesktopAppContext.Instance.UpdateService.CheckAsync(userInitiated: true, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Pankin] Failed to check updates from tray: {ex}");
+        }
+    }
+
+    private async Task RescanAppsFromTrayAsync()
+    {
+        try
+        {
+            await DesktopAppContext.Instance.AppScanner.ScanAppsAsync().ConfigureAwait(false);
+            Dispatcher.UIThread.Post(() => _mainVm?.LoadDefaultApps());
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Pankin] Failed to rescan desktop apps from tray: {ex}");
+        }
+    }
+
+    private static SystemTrayIconPixmap? LoadTrayIconPixmap()
+    {
+        try
+        {
+            using var stream = AssetLoader.Open(new Uri("avares://Pankin.Desktop/Assets/pankin-tray.png"));
+            using var bitmap = new Bitmap(stream);
+            int width = bitmap.PixelSize.Width;
+            int height = bitmap.PixelSize.Height;
+            if (width <= 0 || height <= 0) return null;
+
+            using var wb = new WriteableBitmap(bitmap.PixelSize, bitmap.Dpi, PixelFormat.Bgra8888, AlphaFormat.Unpremul);
+            using var fb = wb.Lock();
+            bitmap.CopyPixels(fb, AlphaFormat.Unpremul);
+
+            bool isBgra = fb.Format == PixelFormat.Bgra8888;
+            bool isRgba = fb.Format == PixelFormat.Rgba8888;
+            if ((!isBgra && !isRgba) || fb.RowBytes < width * 4)
+            {
+                Console.Error.WriteLine($"[Pankin] Unsupported tray icon pixel format: {fb.Format}, rowBytes={fb.RowBytes}");
+                return null;
+            }
+
+            byte[] src = new byte[fb.RowBytes * height];
+            Marshal.Copy(fb.Address, src, 0, src.Length);
+
+            byte[] argb32 = new byte[width * height * 4];
+            for (int y = 0; y < height; y++)
+            {
+                int srcRow = y * fb.RowBytes;
+                int dstRow = y * width * 4;
+                for (int x = 0; x < width; x++)
+                {
+                    int sIdx = srcRow + x * 4;
+                    int dIdx = dstRow + x * 4;
+                    byte b0 = src[sIdx];
+                    byte b1 = src[sIdx + 1];
+                    byte b2 = src[sIdx + 2];
+                    byte b3 = src[sIdx + 3];
+
+                    argb32[dIdx] = b3;
+                    if (isBgra)
+                    {
+                        argb32[dIdx + 1] = b2;
+                        argb32[dIdx + 2] = b1;
+                        argb32[dIdx + 3] = b0;
+                    }
+                    else
+                    {
+                        argb32[dIdx + 1] = b0;
+                        argb32[dIdx + 2] = b1;
+                        argb32[dIdx + 3] = b2;
+                    }
+                }
+            }
+
+            return new SystemTrayIconPixmap(width, height, argb32);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[Pankin] Failed to load tray icon pixmap: {ex}");
+            return null;
+        }
     }
 
     public void ShowRenameWindow(System.Collections.Generic.IEnumerable<string>? files = null)
@@ -600,11 +771,27 @@ public partial class App : Application
         }
     }
 
-    public void ToggleMainWindow(bool bypassThrottle = false)
+    private static bool TryAcquireActionThrottle(ref long lastActionMs, int cooldownMs, bool bypassThrottle)
     {
         long now = Environment.TickCount64;
-        if (!bypassThrottle && now - _lastWindowActionMs < 320) return;
-        _lastWindowActionMs = now;
+        if (bypassThrottle)
+        {
+            Interlocked.Exchange(ref lastActionMs, now);
+            return true;
+        }
+
+        while (true)
+        {
+            long previous = Volatile.Read(ref lastActionMs);
+            if (now - previous < cooldownMs) return false;
+            if (Interlocked.CompareExchange(ref lastActionMs, now, previous) == previous) return true;
+        }
+    }
+
+    public void ToggleMainWindow(bool bypassThrottle = false)
+    {
+        if (!TryAcquireActionThrottle(ref _lastMainToggleMs, 320, bypassThrottle)) return;
+        Interlocked.Increment(ref _panelActivationGeneration);
 
         Dispatcher.UIThread.Post(() =>
         {
@@ -629,9 +816,8 @@ public partial class App : Application
 
     public void ToggleClipboardWindow(bool bypassThrottle = false)
     {
-        long now = Environment.TickCount64;
-        if (!bypassThrottle && now - _lastWindowActionMs < 320) return;
-        _lastWindowActionMs = now;
+        if (!TryAcquireActionThrottle(ref _lastClipboardToggleMs, 320, bypassThrottle)) return;
+        Interlocked.Increment(ref _panelActivationGeneration);
 
         Dispatcher.UIThread.Post(() =>
         {
@@ -655,9 +841,8 @@ public partial class App : Application
 
     public void ShowSuperPanel(string? text = null, double? x = null, double? y = null, string mode = "translate", SelectionContext? context = null, bool bypassThrottle = false)
     {
-        long now = Environment.TickCount64;
-        if (!bypassThrottle && now - _lastWindowActionMs < 280) return;
-        _lastWindowActionMs = now;
+        if (!TryAcquireActionThrottle(ref _lastSuperPanelShowMs, 280, bypassThrottle)) return;
+        var generation = Interlocked.Increment(ref _panelActivationGeneration);
 
         _ = Task.Run(async () =>
         {
@@ -682,6 +867,7 @@ public partial class App : Application
 
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
+                if (generation != Volatile.Read(ref _panelActivationGeneration)) return;
                 if (_superPanelWindow == null) return;
                 _mainWindow?.Hide();
                 _clipboardWindow?.Hide();
@@ -700,8 +886,9 @@ public partial class App : Application
                 {
                     _superPanelWindow.WindowState = WindowState.Normal;
                 }
+                PanelWindowBehavior.NotifyWindowShown(_superPanelWindow);
                 _superPanelWindow.ShowNearPointer(ctx, mode);
-                SurfaceWindow(_superPanelWindow);
+                PanelWindowBehavior.NotifyWindowShown(_superPanelWindow);
                 _superPanelWindowShownMs = Environment.TickCount64;
             });
         });
@@ -709,9 +896,8 @@ public partial class App : Application
 
     public void ShowSettings(int tabIndex = 0, bool bypassThrottle = false)
     {
-        long now = Environment.TickCount64;
-        if (!bypassThrottle && now - _lastWindowActionMs < 320) return;
-        _lastWindowActionMs = now;
+        if (!TryAcquireActionThrottle(ref _lastSettingsShowMs, 320, bypassThrottle)) return;
+        Interlocked.Increment(ref _panelActivationGeneration);
 
         Dispatcher.UIThread.Post(() =>
         {
@@ -727,12 +913,12 @@ public partial class App : Application
         {
             window.WindowState = WindowState.Normal;
         }
-        bool wasTopmost = window.Topmost;
+        PanelWindowBehavior.NotifyWindowShown(window);
         window.Show();
-        window.Topmost = false;
-        window.Topmost = true;
-        if (!wasTopmost)
+        PanelWindowBehavior.NotifyWindowShown(window);
+        if (!window.Topmost)
         {
+            window.Topmost = true;
             window.Topmost = false;
         }
         window.Activate();
@@ -751,6 +937,7 @@ public partial class App : Application
                     }
                     else if (_mainWindow != null)
                     {
+                        Interlocked.Increment(ref _panelActivationGeneration);
                         SurfaceWindow(_mainWindow);
                         _mainWindow.FocusSearchInput();
                     }
@@ -764,6 +951,7 @@ public partial class App : Application
                 case "toggle-superpanel":
                     if (_superPanelWindow != null && _superPanelWindow.IsVisible)
                     {
+                        Interlocked.Increment(ref _panelActivationGeneration);
                         _superPanelWindow.Hide();
                     }
                     else
@@ -782,6 +970,8 @@ public partial class App : Application
             }
         });
     }
+
+    private void ExitApplication() => Dispatcher.UIThread.Post(ShutdownGracefully);
 
     private void ShutdownGracefully()
     {
@@ -803,9 +993,6 @@ public partial class App : Application
 
     private static WindowIcon CreateAppIcon() =>
         LoadWindowIcon("avares://Pankin.Desktop/Assets/pankin-logo.png");
-
-    private static WindowIcon CreateTrayIcon(WindowIcon fallback) =>
-        LoadWindowIcon("avares://Pankin.Desktop/Assets/pankin-tray.png", fallback);
 
     private static WindowIcon LoadWindowIcon(string assetUri, WindowIcon? fallback = null)
     {

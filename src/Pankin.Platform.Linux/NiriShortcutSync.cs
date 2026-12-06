@@ -1,6 +1,10 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using Pankin.Core.Modules.Hosting;
+
+[assembly: InternalsVisibleTo("Pankin.Linux.Tests")]
 
 namespace Pankin.Platform.Linux;
 
@@ -229,9 +233,9 @@ public sealed class NiriShortcutSync
         {
             _configReloader();
         }
-        catch
+        catch (Exception ex)
         {
-            // Best-effort reload
+            Console.Error.WriteLine($"[Pankin][NiriShortcutSync] Config reload failed: {ex.Message}");
         }
 
         return true;
@@ -696,6 +700,25 @@ public sealed class NiriShortcutSync
         return null;
     }
 
+    internal static ProcessStartInfo CreateNiriProcessStartInfo(string niriPath, params string[] args)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = niriPath,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+
+        foreach (var arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        return ProcessEnvironmentHelper.StripAppImageEnvironment(psi);
+    }
+
     private static bool ValidateWithNiri(string tempConfigPath)
     {
         var niriPath = FindExecutableOnPath("niri", "/usr/bin/niri", "/usr/local/bin/niri");
@@ -706,17 +729,13 @@ public sealed class NiriShortcutSync
 
         try
         {
-            using var proc = Process.Start(new ProcessStartInfo
-            {
-                FileName = niriPath,
-                ArgumentList = { "validate", "-c", tempConfigPath },
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
+            using var proc = Process.Start(CreateNiriProcessStartInfo(niriPath, "validate", "-c", tempConfigPath));
 
-            if (proc == null) return false;
+            if (proc == null)
+            {
+                Console.Error.WriteLine("[Pankin][NiriShortcutSync] Failed to start niri validate process.");
+                return false;
+            }
 
             var stdoutTask = proc.StandardOutput.ReadToEndAsync();
             var stderrTask = proc.StandardError.ReadToEndAsync();
@@ -724,14 +743,23 @@ public sealed class NiriShortcutSync
             if (!proc.WaitForExit(5000))
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
+                Console.Error.WriteLine("[Pankin][NiriShortcutSync] niri validate timed out.");
                 return false;
             }
 
             Task.WaitAll([stdoutTask, stderrTask], 500);
-            return proc.ExitCode == 0;
+            if (proc.ExitCode != 0)
+            {
+                var stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result.Trim() : string.Empty;
+                Console.Error.WriteLine($"[Pankin][NiriShortcutSync] niri validate failed (exit {proc.ExitCode}): {stderr}");
+                return false;
+            }
+
+            return true;
         }
-        catch
+        catch (Exception ex)
         {
+            Console.Error.WriteLine($"[Pankin][NiriShortcutSync] niri validate threw exception: {ex.Message}");
             return false;
         }
     }
@@ -743,26 +771,34 @@ public sealed class NiriShortcutSync
 
         try
         {
-            using var proc = Process.Start(new ProcessStartInfo
-            {
-                FileName = niriPath,
-                ArgumentList = { "msg", "action", "load-config-file" },
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
+            using var proc = Process.Start(CreateNiriProcessStartInfo(niriPath, "msg", "action", "load-config-file"));
 
-            if (proc == null) return;
+            if (proc == null)
+            {
+                Console.Error.WriteLine("[Pankin][NiriShortcutSync] Failed to start niri reload process.");
+                return;
+            }
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
 
             if (!proc.WaitForExit(3000))
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
+                Console.Error.WriteLine("[Pankin][NiriShortcutSync] niri msg action load-config-file timed out.");
+                return;
+            }
+
+            Task.WaitAll([stdoutTask, stderrTask], 500);
+            if (proc.ExitCode != 0)
+            {
+                var stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result.Trim() : string.Empty;
+                Console.Error.WriteLine($"[Pankin][NiriShortcutSync] niri reload exited with code {proc.ExitCode}: {stderr}");
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore reload errors
+            Console.Error.WriteLine($"[Pankin][NiriShortcutSync] Failed to reload niri config: {ex.Message}");
         }
     }
 }

@@ -32,9 +32,28 @@ public enum UpdateStep
 }
 
 /// <summary>
+/// 当前运行安装形态，用于筛选对应更新包与选择安装策略
+/// </summary>
+public enum UpdateRuntimeKind
+{
+    Development,
+    AppImage,
+    DebianPackage
+}
+
+/// <summary>
+/// 安装与重启请求载荷（由平台层具体执行）
+/// </summary>
+public sealed record UpdateInstallRequest(
+    UpdateRuntimeKind RuntimeKind,
+    string TargetVersion,
+    string? PackagePath,
+    string ReleasePageUrl);
+
+/// <summary>
 /// 新版本发布信息模型
 /// </summary>
-/// <param name="Version">新版本号，例如 0.1.100</param>
+/// <param name="Version">新版本号，例如 0.5.3</param>
 /// <param name="Notes">去除 Markdown 格式的纯文本版本摘要（最大约 2000 字）</param>
 /// <param name="PublishedAt">发布时间</param>
 /// <param name="SizeBytes">发布包或归档大小（字节）</param>
@@ -56,6 +75,9 @@ public interface IUpdateService
     /// <summary>当前正在运行的程序版本</summary>
     string CurrentVersion { get; }
 
+    /// <summary>当前运行安装形态</summary>
+    UpdateRuntimeKind RuntimeKind => UpdateRuntimeKind.AppImage;
+
     /// <summary>当前更新状态</summary>
     UpdateState State { get; }
 
@@ -74,6 +96,15 @@ public interface IUpdateService
     /// <summary>最近一次成功或尝试检查的时间</summary>
     DateTimeOffset? LastChecked { get; }
 
+    /// <summary>当前已忽略的版本号</summary>
+    string? IgnoredVersion => null;
+
+    /// <summary>已下载并校验通过的安装包本地路径</summary>
+    string? ReadyPackagePath => null;
+
+    /// <summary>当前版本是否匹配到可下载安装包</summary>
+    bool HasDownloadablePackage => false;
+
     /// <summary>状态或属性变更事件</summary>
     event EventHandler? Changed;
 
@@ -83,12 +114,33 @@ public interface IUpdateService
     Task CheckAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// 触发下载（在 Linux 模式下无 MSI 安装包时自动标记 Ready 并就绪）
+    /// 触发检查新版本（区分用户主动点击与后台静默检查；主动检查将绕过已忽略版本）
+    /// </summary>
+    Task CheckAsync(bool userInitiated, CancellationToken cancellationToken = default) =>
+        CheckAsync(cancellationToken);
+
+    /// <summary>
+    /// 触发下载（若当前 Release 无对应安装包则标记 Ready 以便跳转发布页）
     /// </summary>
     Task DownloadAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// 触发就绪后的更新动作（在 Linux 下弹出通知并在默认浏览器打开 Release 页面）
+    /// 取消正在进行的下载并回到 Available 状态
+    /// </summary>
+    void CancelDownload() { }
+
+    /// <summary>
+    /// 忽略当前发现的新版本（后续后台检查将跳过此版本）
+    /// </summary>
+    void IgnoreCurrentRelease() { }
+
+    /// <summary>
+    /// 清除已忽略的版本记录
+    /// </summary>
+    void ClearIgnoredVersion() { }
+
+    /// <summary>
+    /// 触发就绪后的安装与重启（AppImage 原子替换重启 / .deb 升级 / 或打开 Release 页面）
     /// </summary>
     void InstallAndRestart();
 }

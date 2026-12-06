@@ -10,6 +10,7 @@ using Pankin.Core.Clipboard;
 using Pankin.Core.FolderJump;
 using Pankin.Core.Launcher;
 using Pankin.Core.Modules;
+using Pankin.Core.Modules.Hosting;
 using Pankin.Core.Rename;
 using Pankin.Core.Settings;
 using Pankin.Core.Setup;
@@ -47,7 +48,10 @@ public sealed class DesktopAppContext : IDisposable
     public IFolderJumpService FolderJumpService { get; }
     public FolderJumpStore FolderJumpStore { get; }
     public ISetupWizardService SetupWizardService { get; }
+    public ISystemTrayService SystemTray { get; }
+    public Action? RequestShutdown { get; set; }
 
+    private readonly LinuxUpdateInstaller _updateInstaller = new();
     private readonly CancellationTokenSource _windowWatcherCts = new();
     private Task? _windowWatcherTask;
     private string? _lastForegroundApp;
@@ -91,11 +95,19 @@ public sealed class DesktopAppContext : IDisposable
         FolderJumpService = new LinuxFolderJumpService(FolderJumpStore);
         BatchRenamer = new BatchRenamer();
         SetupWizardService = new SetupWizardService();
+        SystemTray = new LinuxSystemTrayService();
 
         UpdateService = new UpdateService(
-            currentVersion: "0.5.2",
+            currentVersion: AppVersionInfo.CurrentVersion,
+            dataDirectory: RuntimeMode.Current.DataDirectory,
             automatic: () => SettingsStore.Current.Update.AutoUpdate,
-            openReleaseUrlOrInstall: url => _ = ActionHost.OpenAsync(url));
+            openReleaseUrlOrInstall: url => _ = ActionHost.OpenAsync(url),
+            runtimeKind: LinuxUpdateInstaller.DetectRuntimeKind(),
+            installHandler: req => _updateInstaller.InstallAndRestart(req, () => RequestShutdown?.Invoke()),
+            initialLastChecked: SettingsStore.Current.Update.LastChecked,
+            onLastCheckedChanged: ts => SettingsStore.Update(s => s with { Update = s.Update with { LastChecked = ts } }),
+            getIgnoredVersion: () => SettingsStore.Current.Update.IgnoredVersion,
+            setIgnoredVersion: ver => SettingsStore.Update(s => s with { Update = s.Update with { IgnoredVersion = ver } }));
 
         Modules = new ModuleHost(
             entries:
@@ -343,6 +355,7 @@ public sealed class DesktopAppContext : IDisposable
         PowerTimer.Dispose();
         WebSuggestions.Dispose();
         InputHook.Dispose();
+        SystemTray.Dispose();
         ClipboardHistory.Dispose();
         ClipboardService.Dispose();
         if (UpdateService is IDisposable disposableUpdate)

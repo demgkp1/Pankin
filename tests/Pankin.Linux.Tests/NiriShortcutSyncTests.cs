@@ -275,4 +275,38 @@ public sealed class NiriShortcutSyncTests : IDisposable
             configReloader: () => { });
         Assert.False(missingConfig.Sync("Ctrl+Space", "Alt+V", "Alt+S"));
     }
+
+    [Fact]
+    public void CreateNiriProcessStartInfoStripsAppImageEnvironment()
+    {
+        var originalAppImage = Environment.GetEnvironmentVariable("APPIMAGE");
+        var originalAppDir = Environment.GetEnvironmentVariable("APPDIR");
+        var originalLdLibraryPath = Environment.GetEnvironmentVariable("LD_LIBRARY_PATH");
+
+        const string fakeAppDir = "/tmp/.mount_PankinNiriTest";
+        try
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", "/opt/Pankin.AppImage");
+            Environment.SetEnvironmentVariable("APPDIR", fakeAppDir);
+            Environment.SetEnvironmentVariable("LD_LIBRARY_PATH", $"{fakeAppDir}/usr/lib:/usr/local/lib");
+
+            var psi = NiriShortcutSync.CreateNiriProcessStartInfo("/usr/bin/niri", "validate", "-c", "/tmp/config.kdl");
+
+            Assert.Equal("/usr/bin/niri", psi.FileName);
+            Assert.Equal(new[] { "validate", "-c", "/tmp/config.kdl" }, psi.ArgumentList);
+            Assert.True(psi.RedirectStandardOutput);
+            Assert.True(psi.RedirectStandardError);
+            Assert.False(psi.UseShellExecute);
+            Assert.True(psi.CreateNoWindow);
+            Assert.False(psi.Environment.ContainsKey("APPIMAGE"));
+            Assert.False(psi.Environment.ContainsKey("APPDIR"));
+            Assert.Equal("/usr/local/lib", psi.Environment["LD_LIBRARY_PATH"]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", originalAppImage);
+            Environment.SetEnvironmentVariable("APPDIR", originalAppDir);
+            Environment.SetEnvironmentVariable("LD_LIBRARY_PATH", originalLdLibraryPath);
+        }
+    }
 }

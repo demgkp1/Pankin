@@ -393,7 +393,7 @@ public partial class SettingsViewModel : ViewModelBase
         _context = context;
 
         ModulesSettings = new ModulesSettingsViewModel(_context.Modules);
-        UpdateSettings = new UpdateViewModel(_context.UpdateService);
+        UpdateSettings = new UpdateViewModel(_context.UpdateService, _context.SettingsStore);
 
         InitNavTabs();
         InitModulesGrid();

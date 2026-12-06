@@ -109,3 +109,33 @@ public interface IGlobalInputHook : IDisposable
     Task StartAsync(CancellationToken ct = default);
     Task StopAsync();
 }
+
+public sealed record SystemTrayIconPixmap(int Width, int Height, byte[] Argb32Data);
+
+public sealed record SystemTrayMenuItem(
+    int Id,
+    string Label,
+    bool IsSeparator = false,
+    bool IsEnabled = true);
+
+/// <summary>
+/// 跨平台系统托盘图标服务接口（Linux 下基于合规 org.kde.StatusNotifierItem + com.canonical.dbusmenu）
+/// </summary>
+public interface ISystemTrayService : IDisposable
+{
+    event EventHandler? Activated;
+    event EventHandler<int>? MenuItemClicked;
+
+    Task StartAsync(
+        string id,
+        string title,
+        string tooltip,
+        SystemTrayIconPixmap? iconPixmap,
+        IReadOnlyList<SystemTrayMenuItem> menuItems,
+        bool isVisible = true,
+        CancellationToken ct = default);
+
+    void SetVisible(bool isVisible);
+    void SetToolTip(string title, string tooltip);
+    void UpdateMenu(IReadOnlyList<SystemTrayMenuItem> menuItems);
+}

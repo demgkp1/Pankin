@@ -13,6 +13,7 @@ using Pankin.Core.Abstractions;
 using Pankin.Core.Launcher;
 using Pankin.Core.Localization;
 using Pankin.Core.Modules.Hosting;
+using Pankin.Core.Updates;
 using Pankin.Desktop.Services;
 
 namespace Pankin.Desktop.ViewModels;
@@ -375,6 +376,15 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     private int _selectedIndex = -1;
 
+    [ObservableProperty]
+    private bool _hasAvailableUpdate;
+
+    [ObservableProperty]
+    private string _updateBannerText = string.Empty;
+
+    public Action? OpenUpdateSettings { get; set; }
+    public IRelayCommand OpenUpdateSettingsCommand { get; }
+
     public ObservableCollection<AppTileItem> RecentApps { get; } = [];
     public ObservableCollection<AppTileItem> PinnedTools { get; } = [];
     public ObservableCollection<QuickActionTile> QuickActions { get; } = [];
@@ -392,6 +402,19 @@ public partial class MainViewModel : ViewModelBase
     public MainViewModel(DesktopAppContext context)
     {
         _context = context;
+
+        OpenUpdateSettingsCommand = new RelayCommand(() =>
+        {
+            RequestHideWindow?.Invoke();
+            if (OpenUpdateSettings != null)
+            {
+                OpenUpdateSettings.Invoke();
+            }
+            else
+            {
+                RequestOpenSettings?.Invoke(10);
+            }
+        });
 
         var launcherSettings = _context.SettingsStore.Current.Launcher;
         if (!launcherSettings.DefaultToolsInitialized && (launcherSettings.PinnedAppIds == null || launcherSettings.PinnedAppIds.Count == 0))
@@ -429,6 +452,23 @@ public partial class MainViewModel : ViewModelBase
     }
 
     public string HotkeyDisplay => _context.SettingsStore.Current.Launcher.Hotkey;
+
+    public void RefreshUpdateStatus(UpdateState state, UpdateRelease? latest)
+    {
+        if (latest is not null && state is UpdateState.Available or UpdateState.Ready)
+        {
+            var ver = latest.Version.TrimStart('v', 'V');
+            HasAvailableUpdate = true;
+            UpdateBannerText = state == UpdateState.Ready
+                ? $"v{ver} 已就绪，点击更新"
+                : $"发现新版本 v{ver}";
+        }
+        else
+        {
+            HasAvailableUpdate = false;
+            UpdateBannerText = string.Empty;
+        }
+    }
 
     public bool IsAppPinned(string id)
     {

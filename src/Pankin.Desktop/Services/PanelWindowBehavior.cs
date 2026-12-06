@@ -31,6 +31,9 @@ public static class PanelWindowBehavior
     public static bool ContainsScreenPointWithPopups(Window window, double x, double y) =>
         ContainsScreenPoint(window, x, y) || OwnedPopupRoots(window).Any(popup => ContainsScreenPoint(popup, x, y));
 
+    public static void NotifyWindowShown(Window window) =>
+        DeactivationStates.GetValue(window, static w => new DeactivationState(w)).NotifyShown();
+
     public static void HideAfterDeactivation(Window window, Action? beforeHide = null) =>
         DeactivationStates.GetValue(window, static w => new DeactivationState(w)).Schedule(beforeHide);
 
@@ -51,17 +54,28 @@ public static class PanelWindowBehavior
 
     private sealed class DeactivationState
     {
+        private const int DefaultDeactivationDelayMs = 120;
+        private const int ShowGracePeriodMs = 350;
+
         private readonly Window _window;
-        private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(120) };
+        private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(DefaultDeactivationDelayMs) };
         private Action? _beforeHide;
+        private long _suppressHideUntilMs;
 
         public DeactivationState(Window window)
         {
             _window = window;
             _timer.Tick += OnTick;
+            window.Opened += OnOpened;
             window.Activated += OnActivated;
             window.PropertyChanged += OnPropertyChanged;
             window.Closed += OnClosed;
+        }
+
+        public void NotifyShown()
+        {
+            Cancel();
+            RefreshGracePeriod();
         }
 
         public void Schedule(Action? beforeHide)
@@ -69,8 +83,16 @@ public static class PanelWindowBehavior
             Cancel();
             if (!_window.IsVisible || !HideEnabled) return;
             _beforeHide = beforeHide;
+            long remainingGraceMs = _suppressHideUntilMs - Environment.TickCount64;
+            int delayMs = remainingGraceMs > 0
+                ? (int)Math.Min(int.MaxValue, Math.Max(DefaultDeactivationDelayMs, remainingGraceMs + 20))
+                : DefaultDeactivationDelayMs;
+            _timer.Interval = TimeSpan.FromMilliseconds(delayMs);
             _timer.Start();
         }
+
+        private void RefreshGracePeriod() =>
+            _suppressHideUntilMs = Environment.TickCount64 + ShowGracePeriodMs;
 
         private static bool HideEnabled => DesktopAppContext.Instance.SettingsStore.Current.General.HideOnDeactivate;
 
@@ -83,12 +105,21 @@ public static class PanelWindowBehavior
                 return;
             }
 
+            long remainingGraceMs = _suppressHideUntilMs - Environment.TickCount64;
+            if (remainingGraceMs > 0)
+            {
+                _timer.Interval = TimeSpan.FromMilliseconds(Math.Min(int.MaxValue, remainingGraceMs + 20));
+                _timer.Start();
+                return;
+            }
+
             // Hover is not keyboard focus: Alt+Tab can leave the mouse over an inactive panel.
             // Only an active owned dialog/popup may keep a deactivated panel visible. Recheck
             // while that popup owns focus so closing it or switching away cannot strand a panel.
             if (_window.OwnedWindows.Any(w => w.IsVisible && w.IsActive) ||
                 OwnedPopupRoots(_window).Any(popup => popup.IsActive))
             {
+                _timer.Interval = TimeSpan.FromMilliseconds(DefaultDeactivationDelayMs);
                 _timer.Start();
                 return;
             }
@@ -105,17 +136,28 @@ public static class PanelWindowBehavior
             _beforeHide = null;
         }
 
+        private void OnOpened(object? sender, EventArgs e) => RefreshGracePeriod();
+
         private void OnActivated(object? sender, EventArgs e) => Cancel();
 
         private void OnPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
         {
-            if (e.Property == Visual.IsVisibleProperty && !_window.IsVisible) Cancel();
+            if (e.Property != Visual.IsVisibleProperty) return;
+            if (_window.IsVisible)
+            {
+                RefreshGracePeriod();
+            }
+            else
+            {
+                Cancel();
+            }
         }
 
         private void OnClosed(object? sender, EventArgs e)
         {
             Cancel();
             _timer.Tick -= OnTick;
+            _window.Opened -= OnOpened;
             _window.Activated -= OnActivated;
             _window.PropertyChanged -= OnPropertyChanged;
             _window.Closed -= OnClosed;

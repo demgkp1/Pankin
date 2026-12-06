@@ -139,7 +139,7 @@
 
                         <!-- 底部版本信息 -->
                         <TextBlock Grid.Row="2"
-                                   Text="Pankin v0.5.2 (Ubuntu Linux)"
+                                   Text="{Binding UpdateSettings.CurrentVersionDisplay}"
                                    Classes="caption"
                                    HorizontalAlignment="Center"
                                    Margin="0,8,0,0" />
@@ -970,42 +970,116 @@
 
                                 <!-- 在线更新卡片 (UpdateViewModel) -->
                                 <Border Classes="module-card">
-                                    <StackPanel Spacing="12">
+                                    <StackPanel Spacing="14">
                                         <Grid ColumnDefinitions="*,Auto">
                                             <StackPanel Grid.Column="0" Spacing="4">
-                                                <TextBlock Text="软件版本检查" Classes="body" FontWeight="SemiBold" />
-                                                <TextBlock Text="{Binding UpdateSettings.StatusText}" Classes="caption" />
-                                            </StackPanel>
-                                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                                                <Button Content="检查更新"
-                                                        Command="{Binding UpdateSettings.CheckUpdateCommand}"
-                                                        IsEnabled="{Binding !UpdateSettings.IsChecking}"
-                                                        Classes="accent"
-                                                        Padding="14,6"
-                                                        FontSize="12" />
-                                                <Button Content="打开发布页面"
-                                                        Command="{Binding UpdateSettings.OpenReleasePageCommand}"
-                                                        IsVisible="{Binding UpdateSettings.IsAvailable}"
-                                                        Classes="secondary-btn"
-                                                        Padding="14,6"
-                                                        FontSize="12" />
+                                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                    <TextBlock Text="软件更新" Classes="body" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                    <Border Classes="pill">
+                                                        <TextBlock Text="{Binding UpdateSettings.RuntimeModeText}" />
+                                                    </Border>
+                                                </StackPanel>
+                                                <TextBlock Text="{Binding UpdateSettings.CurrentVersionDisplay}" Classes="caption" />
+                                                <TextBlock Text="{Binding UpdateSettings.StatusText}" Classes="secondary" TextWrapping="Wrap" />
+                                                <TextBlock Text="{Binding UpdateSettings.LastCheckedText}" Classes="caption" />
                                             </StackPanel>
                                         </Grid>
 
-                                        <!-- 下载进度条 -->
-                                        <ProgressBar IsVisible="{Binding UpdateSettings.IsDownloading}"
-                                                     Value="{Binding UpdateSettings.DownloadProgress}"
-                                                     Minimum="0" Maximum="1"
-                                                     Height="3"
-                                                     Background="{DynamicResource Pk.SurfaceInput}"
-                                                     Foreground="{DynamicResource Pk.Accent}" />
+                                        <!-- 操作按钮区（按状态机动态显隐） -->
+                                        <WrapPanel Orientation="Horizontal">
+                                            <Button Content="检查更新"
+                                                    Command="{Binding UpdateSettings.CheckUpdateCommand}"
+                                                    IsEnabled="{Binding UpdateSettings.CanCheck}"
+                                                    Classes="secondary-btn"
+                                                    Padding="14,6"
+                                                    FontSize="12"
+                                                    Margin="0,0,8,6" />
+                                            <Button Content="下载更新"
+                                                    Command="{Binding UpdateSettings.DownloadUpdateCommand}"
+                                                    IsVisible="{Binding UpdateSettings.CanDownload}"
+                                                    Classes="accent"
+                                                    Padding="14,6"
+                                                    FontSize="12"
+                                                    Margin="0,0,8,6" />
+                                            <Button Content="取消下载"
+                                                    Command="{Binding UpdateSettings.CancelDownloadCommand}"
+                                                    IsVisible="{Binding UpdateSettings.CanCancelDownload}"
+                                                    Classes="secondary-btn"
+                                                    Padding="14,6"
+                                                    FontSize="12"
+                                                    Margin="0,0,8,6" />
+                                            <Button Content="{Binding UpdateSettings.InstallButtonText}"
+                                                    Command="{Binding UpdateSettings.InstallAndRestartCommand}"
+                                                    IsVisible="{Binding UpdateSettings.CanInstall}"
+                                                    Classes="accent"
+                                                    Padding="14,6"
+                                                    FontSize="12"
+                                                    Margin="0,0,8,6" />
+                                            <Button Content="忽略此版本"
+                                                    Command="{Binding UpdateSettings.IgnoreVersionCommand}"
+                                                    IsVisible="{Binding UpdateSettings.CanIgnore}"
+                                                    Classes="ghost"
+                                                    Padding="12,6"
+                                                    FontSize="12"
+                                                    Margin="0,0,8,6" />
+                                            <Button Content="查看发布页"
+                                                    Command="{Binding UpdateSettings.OpenReleasePageCommand}"
+                                                    IsVisible="{Binding UpdateSettings.HasReleasePage}"
+                                                    Classes="secondary-btn"
+                                                    Padding="14,6"
+                                                    FontSize="12"
+                                                    Margin="0,0,8,6" />
+                                        </WrapPanel>
 
-                                        <!-- 错误提示 -->
-                                        <TextBlock IsVisible="{Binding UpdateSettings.HasFailed}"
-                                                   Text="{Binding UpdateSettings.Error}"
-                                                   Classes="caption"
-                                                   Foreground="{DynamicResource Pk.Danger}"
-                                                   TextWrapping="Wrap" />
+                                        <!-- 下载进度条 -->
+                                        <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding UpdateSettings.IsDownloading}">
+                                            <ProgressBar Grid.Column="0"
+                                                         Value="{Binding UpdateSettings.DownloadProgress}"
+                                                         Minimum="0" Maximum="1"
+                                                         Height="4"
+                                                         VerticalAlignment="Center"
+                                                         Background="{DynamicResource Pk.SurfaceInput}"
+                                                         Foreground="{DynamicResource Pk.Accent}" />
+                                            <TextBlock Grid.Column="1"
+                                                       Text="{Binding UpdateSettings.DownloadPercentText}"
+                                                       Classes="caption"
+                                                       Margin="10,0,0,0"
+                                                       VerticalAlignment="Center" />
+                                        </Grid>
+
+                                        <!-- 错误提示条 -->
+                                        <Border IsVisible="{Binding UpdateSettings.HasFailed}"
+                                                Background="{DynamicResource Pk.DangerSoft}"
+                                                BorderBrush="{DynamicResource Pk.Danger}"
+                                                BorderThickness="1"
+                                                CornerRadius="{StaticResource Pk.Radius.Control}"
+                                                Padding="10,8">
+                                            <TextBlock Text="{Binding UpdateSettings.ErrorMessage}"
+                                                       Classes="caption"
+                                                       Foreground="{DynamicResource Pk.Danger}"
+                                                       TextWrapping="Wrap" />
+                                        </Border>
+
+                                        <Border Classes="divider-h" />
+
+                                        <!-- 自动检查与自动下载开关 -->
+                                        <Grid ColumnDefinitions="*,Auto">
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="启动时自动检查更新" Classes="body" FontWeight="Medium" />
+                                                <TextBlock Text="启动 Pankin 后在后台静默检测 GitHub Releases 新版本" Classes="caption" Margin="0,2,0,0" />
+                                            </StackPanel>
+                                            <ToggleSwitch Grid.Column="1" IsChecked="{Binding UpdateSettings.CheckOnStartup, Mode=TwoWay}" OnContent="" OffContent="" />
+                                        </Grid>
+
+                                        <Border Classes="divider-h" />
+
+                                        <Grid ColumnDefinitions="*,Auto">
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="发现新版本时自动后台下载" Classes="body" FontWeight="Medium" />
+                                                <TextBlock Text="检测到可用更新包后自动下载并完成 SHA256 校验" Classes="caption" Margin="0,2,0,0" />
+                                            </StackPanel>
+                                            <ToggleSwitch Grid.Column="1" IsChecked="{Binding UpdateSettings.AutoUpdate, Mode=TwoWay}" OnContent="" OffContent="" />
+                                        </Grid>
 
                                         <!-- 新版更新日志 -->
                                         <Border IsVisible="{Binding UpdateSettings.HasReleaseNotes}"
@@ -1014,10 +1088,31 @@
                                                 BorderThickness="1"
                                                 CornerRadius="{StaticResource Pk.Radius.Control}"
                                                 Padding="12"
-                                                Margin="0,4,0,0">
-                                            <StackPanel Spacing="6">
-                                                <TextBlock Text="更新说明 (Release Notes):" Classes="body" FontWeight="SemiBold" Foreground="{DynamicResource Pk.AccentText}" />
-                                                <TextBlock Text="{Binding UpdateSettings.ReleaseNotes}" Classes="caption" TextWrapping="Wrap" MaxHeight="160" />
+                                                Margin="0,2,0,0">
+                                            <StackPanel Spacing="8">
+                                                <Grid ColumnDefinitions="*,Auto">
+                                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                        <TextBlock Text="更新说明 (Release Notes)" Classes="body" FontWeight="SemiBold" Foreground="{DynamicResource Pk.AccentText}" />
+                                                        <Border Classes="pill" IsVisible="{Binding UpdateSettings.LatestVersionDisplay, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                                                            <TextBlock Text="{Binding UpdateSettings.LatestVersionDisplay}" />
+                                                        </Border>
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding UpdateSettings.PublishedDateText}"
+                                                                   Classes="caption"
+                                                                   IsVisible="{Binding UpdateSettings.PublishedDateText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                                                        <TextBlock Text="{Binding UpdateSettings.PackageSizeText}"
+                                                                   Classes="caption"
+                                                                   IsVisible="{Binding UpdateSettings.PackageSizeText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                                                    </StackPanel>
+                                                </Grid>
+                                                <ScrollViewer MaxHeight="160" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                                    <TextBlock Text="{Binding UpdateSettings.ReleaseNotes}"
+                                                               Classes="caption"
+                                                               Foreground="{DynamicResource Pk.TextSecondary}"
+                                                               TextWrapping="Wrap"
+                                                               LineHeight="18" />
+                                                </ScrollViewer>
                                             </StackPanel>
                                         </Border>
                                     </StackPanel>

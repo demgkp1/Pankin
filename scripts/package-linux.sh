@@ -9,7 +9,19 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-VERSION="0.5.2"
+DEFAULT_VERSION="0.5.3"
+VERSION=""
+if [[ -n "${1:-}" ]]; then
+  VERSION="${1#v}"
+elif [[ -n "${PANKIN_VERSION:-}" ]]; then
+  VERSION="${PANKIN_VERSION#v}"
+elif [[ -n "${GITHUB_REF_NAME:-}" ]]; then
+  CANDIDATE_VERSION="${GITHUB_REF_NAME#v}"
+  if [[ "${CANDIDATE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+    VERSION="${CANDIDATE_VERSION}"
+  fi
+fi
+VERSION="${VERSION:-${DEFAULT_VERSION}}"
 APP_NAME="pankin"
 APP_DISPLAY_NAME="Pankin"
 DEB_ARCH="amd64"
